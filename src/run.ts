@@ -4,7 +4,8 @@ import { join, relative, resolve } from "node:path"
 import { copyProject } from "./copies"
 import { exactly, measureTests, testArg, type Unit } from "./coverage"
 import { changesSince, gitRoot, projectFiles, type Changes } from "./git"
-import { findMutants, type Mutant } from "./mutants"
+import { findMutants, parses, type Mutant } from "./mutants"
+import { addProbes } from "./probes"
 import { firstFailure, onWorkers, runBun, stopAll, type Run, type Worker } from "./workers"
 
 const SOURCE_FILE = /\.[cm]?[jt]sx?$/
@@ -23,9 +24,12 @@ const TIMEOUT_MARGIN_MS = 10_000
  */
 export type Status = "caught" | "missed" | "timeout" | "uncovered" | "flaky"
 
-export interface Result extends Mutant {
+export interface Result extends Omit<Mutant, "probe"> {
   status: Status
-  /** The tests run, as `<file> > <full name>`, or a file alone where the whole file ran. */
+  /**
+   * The tests run, as `<file> > <full name>`, or a file alone where the whole file ran. A missed mutant has none
+   * when its value differed in no test that reaches it.
+   */
   tests: string[]
   /** The first test that failed. */
   failed?: string
@@ -128,29 +132,44 @@ export async function testMutants(plan: Plan, options: TestOptions): Promise<Res
       const lines = wanted.get(mutant.file) ?? wanted.set(mutant.file, new Set()).get(mutant.file)!
       for (let line = mutant.firstLine; line <= mutant.lastLine; line++) lines.add(line)
     }
+    const withProbes = new Map<string, string>()
+    for (const [file, source] of sources) {
+      const probes = plan.mutants.flatMap((mutant, id) => (mutant.file === file && mutant.probe ? [{ id, probe: mutant.probe }] : []))
+      const probed = addProbes(source, withProbes.size, probes, (result) => parses(file, result))
+      if (probed === null) log(`${file} does not parse with probes in it, so every test that reaches a mutant in it runs.`)
+      else withProbes.set(file, probed)
+    }
     log(`Running ${testFiles.length} test files with coverage…`)
-    const units = await measureTests({ testFiles, workers, base, scratch, wanted, log })
+    const units = await measureTests({ testFiles, workers, base, scratch, wanted, sources, withProbes, log })
+    for (const worker of workers) {
+      for (const [file, source] of sources) {
+        if (readFileSync(join(worker.folder, file), "utf8") !== source) throw new Error(`${file} in a copy is not as it is in the project.`)
+      }
+    }
 
     log(`Running ${plan.mutants.length} mutants…`)
     const results: Result[] = []
-    await onWorkers(plan.mutants, workers, async (mutant, worker) => {
+    const numbered = plan.mutants.map((mutant, id) => ({ mutant, id }))
+    await onWorkers(numbered, workers, async ({ mutant: { probe, ...mutant }, id }, worker) => {
       const reaching = units.filter((unit) => {
         const lines = unit.lines.get(mutant.file)
         if (!lines) return false
         for (let line = mutant.firstLine; line <= mutant.lastLine; line++) if (lines.has(line)) return true
         return false
       })
+      // A test where the mutant computes the same value as the code as it is cannot fail on the mutant.
+      const differing = reaching.filter((unit) => !probe || !unit.probed.has(mutant.file) || unit.differs.has(id))
       const result: Result = {
         ...mutant,
-        status: "uncovered",
-        tests: reaching.map((unit) => (unit.name === null ? unit.file : `${unit.file} > ${unit.name}`)),
+        status: reaching.length ? "missed" : "uncovered",
+        tests: differing.map((unit) => (unit.name === null ? unit.file : `${unit.file} > ${unit.name}`)),
       }
-      if (reaching.length) {
+      if (differing.length) {
         const source = sources.get(mutant.file)!
         const path = join(worker.folder, mutant.file)
         writeFileSync(path, source.slice(0, mutant.start) + mutant.replacement + source.slice(mutant.end))
         try {
-          Object.assign(result, await runMutant(worker, base, reaching))
+          Object.assign(result, await runMutant(worker, base, differing))
         } finally {
           writeFileSync(path, source)
         }

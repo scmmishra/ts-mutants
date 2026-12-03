@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readFileSync } from "node:fs"
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { join, relative, resolve } from "node:path"
+import { parseRecord, RECORD } from "./probes"
 import { onWorkers, runBun, type Worker } from "./workers"
 
 /** A coverage run of one test file that takes longer than this has hung. */
@@ -8,14 +9,19 @@ const FILE_TIMEOUT_MS = 10 * 60_000
 const ALONE_FACTOR = 3
 const ALONE_MARGIN_MS = 10_000
 
-/** One test, or a whole test file, and the lines of the mutated files it runs. */
+/** One test, or a whole test file, and what it does with the mutated files. */
 export interface Unit {
   /** The test file, from the root. */
   file: string
   /** The test's full name, as `bun test -t` matches it. Null stands for every test in the file. */
   name: string | null
   ms: number
+  /** The lines it runs, in each mutated file. */
   lines: Map<string, Set<number>>
+  /** The mutated files whose probes it recorded. For any other file, nothing is known about which mutants differ. */
+  probed: Set<string>
+  /** The mutants whose value differed while it ran. */
+  differs: Set<number>
 }
 
 /** Reads an lcov report: for each file, how many times each line ran. Paths in the report are from `cwd`. */
@@ -81,10 +87,14 @@ export interface Measure {
   workers: Worker[]
   /** The folder the tests run in, from the root. */
   base: string
-  /** Where coverage reports go. */
+  /** Where reports go. */
   scratch: string
   /** The lines that hold a mutant, in each mutated file. */
   wanted: Map<string, Set<number>>
+  /** The mutated files as they are, by path from the root. */
+  sources: Map<string, string>
+  /** The mutated files that take probes, with their probes in. A file's number, in the records, is its place here. */
+  withProbes: Map<string, string>
   log: (message: string) => void
 }
 
@@ -92,16 +102,21 @@ export interface Measure {
 export const testArg = (base: string, file: string) => `./${relative(base, file)}`
 
 /**
- * Finds the tests that run the mutated lines. Each test file runs once with coverage, which also checks that it
- * passes. In each file that runs a mutated line, each test then runs alone with coverage, so a mutant runs only the
- * tests that reach it. A file with a test that fails alone, twice, runs whole.
+ * Finds the tests that run the mutated lines, and the mutants whose value differs in each.
+ *
+ * Each test file runs once with coverage, on the code as it is, which also checks that it passes. In each file that
+ * runs a mutated line, each test then runs alone, with coverage and with the probes in the code. So a mutant runs
+ * only the tests that reach it, and of those only the tests where its value differs. A file with a test that fails
+ * alone, twice, runs whole, and nothing is known about which mutants differ in it.
  */
-export async function measureTests({ testFiles, workers, base, scratch, wanted, log }: Measure): Promise<Unit[]> {
+export async function measureTests({ testFiles, workers, base, scratch, wanted, sources, withProbes, log }: Measure): Promise<Unit[]> {
   let reports = 0
   const coverage = async (worker: Worker, args: string[], timeoutMs: number) => {
     const dir = join(scratch, "coverage", String(reports++))
-    const run = await runBun(worker, ["test", ...args, "--coverage", "--coverage-reporter=lcov", `--coverage-dir=${dir}`], timeoutMs)
-    return { run, dir, lines: () => linesRun(join(dir, "lcov.info"), worker) }
+    const record = join(dir, "record")
+    mkdirSync(dir, { recursive: true })
+    const run = await runBun(worker, ["test", ...args, "--coverage", "--coverage-reporter=lcov", `--coverage-dir=${dir}`], timeoutMs, { [RECORD]: record })
+    return { run, lines: () => linesRun(join(dir, "lcov.info"), worker), record: () => recorded(record) }
   }
   const linesRun = (report: string, worker: Worker) => {
     const lines = new Map<string, Set<number>>()
@@ -113,6 +128,16 @@ export async function measureTests({ testFiles, workers, base, scratch, wanted, 
     }
     return lines
   }
+  const probedFiles = [...withProbes.keys()]
+  const recorded = (record: string) => {
+    const { loaded, differs } = parseRecord(existsSync(record) ? readFileSync(record, "utf8") : "")
+    return { probed: new Set([...loaded].map((id) => probedFiles[id]!)), differs }
+  }
+  const unknown = () => ({ probed: new Set<string>(), differs: new Set<number>() })
+  const write = (worker: Worker, files: Map<string, string>) => {
+    for (const [file, source] of files) writeFileSync(join(worker.folder, file), source)
+  }
+  const asItIs = new Map([...withProbes.keys()].map((file) => [file, sources.get(file)!]))
 
   // Bun writes no JUnit report into a folder that does not exist.
   mkdirSync(join(scratch, "junit"), { recursive: true })
@@ -134,33 +159,51 @@ export async function measureTests({ testFiles, workers, base, scratch, wanted, 
   const alone: { file: string; name: string }[] = []
   for (const [file, { names, ms, lines }] of files) {
     const reaches = [...wanted].some(([source, wantedLines]) => [...(lines.get(source) ?? [])].some((line) => wantedLines.has(line)))
-    if (!reaches || names?.length === 0) continue
-    if (names === null) units.push({ file, name: null, ms, lines })
-    else if (names.length === 1) units.push({ file, name: names[0]!, ms, lines })
+    if (!reaches) continue
+    if (names === null) units.push({ file, name: null, ms, lines, ...unknown() })
     else alone.push(...names.map((name) => ({ file, name })))
   }
 
-  log(`Measuring which of ${alone.length} tests run the mutated lines…`)
+  log(`Measuring what each of ${alone.length} tests does with the mutated lines…`)
   const found = new Map<string, Unit[]>()
   const together = new Set<string>()
-  await onWorkers(alone, workers, async ({ file, name }, worker) => {
-    if (together.has(file)) return
-    const args = [testArg(base, file), "-t", exactly([name])]
-    const timeout = files.get(file)!.ms * ALONE_FACTOR + ALONE_MARGIN_MS
-    let measured = await coverage(worker, args, timeout)
-    // A test that fails under load may pass when it runs again.
-    if (measured.run.code !== 0) measured = await coverage(worker, args, timeout)
-    if (measured.run.code !== 0) {
-      together.add(file)
-      return
-    }
-    ;(found.get(file) ?? found.set(file, []).get(file)!).push({ file, name, ms: measured.run.ms, lines: measured.lines() })
-  })
+  const blind = new Set<string>()
+  for (const worker of workers) write(worker, withProbes)
+  try {
+    await onWorkers(alone, workers, async ({ file, name }, worker) => {
+      if (together.has(file)) return
+      const args = [testArg(base, file), "-t", exactly([name])]
+      const timeout = files.get(file)!.ms * ALONE_FACTOR + ALONE_MARGIN_MS
+      const units = found.get(file) ?? found.set(file, []).get(file)!
+      let measured = await coverage(worker, args, timeout)
+      // A test that fails under load may pass when it runs again.
+      if (measured.run.code !== 0) measured = await coverage(worker, args, timeout)
+      if (measured.run.code === 0) {
+        units.push({ file, name, ms: measured.run.ms, lines: measured.lines(), ...measured.record() })
+        return
+      }
+      // The test may fail because it needs the tests before it, or because of the probes. The code as it is tells.
+      write(worker, asItIs)
+      try {
+        measured = await coverage(worker, args, timeout)
+      } finally {
+        write(worker, withProbes)
+      }
+      if (measured.run.code !== 0) together.add(file)
+      else {
+        blind.add(`${file} > ${name}`)
+        units.push({ file, name, ms: measured.run.ms, lines: measured.lines(), ...unknown() })
+      }
+    })
+  } finally {
+    for (const worker of workers) write(worker, asItIs)
+  }
   for (const file of new Set(alone.map(({ file }) => file))) {
     const { ms, lines } = files.get(file)!
-    if (together.has(file)) units.push({ file, name: null, ms, lines })
+    if (together.has(file)) units.push({ file, name: null, ms, lines, ...unknown() })
     else units.push(...(found.get(file) ?? []))
   }
   if (together.size) log(`These test files run whole, as a test in each fails when it runs alone: ${[...together].join(", ")}`)
+  if (blind.size) log(`These tests fail with the probes in the code, so they run on every mutant they reach: ${[...blind].join(", ")}`)
   return units
 }

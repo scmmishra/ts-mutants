@@ -54,6 +54,9 @@ test("lists the mutants no test notices, and leaves the project's files as they 
 
   const status = (line: number, replacement: string) => results.find((result) => result.line === line && result.replacement === replacement)?.status
   expect(status(2, ">")).toBe("missed")
+  // No test passes 100, so > gives what >= gives in every test. The mutant is missed with no test run.
+  const never = results.find((result) => result.line === 2 && result.replacement === ">")!
+  expect([never.tests, never.ms]).toEqual([[], undefined])
   expect(status(2, "<")).toBe("caught")
   expect(status(2, "/")).toBe("caught")
   expect(status(7, ">=")).toBe("caught")
@@ -105,4 +108,64 @@ test("keeps what the test before saw", () => {
   const results = await testMutants(plan({ cwd: dir, files: ["src/price.ts"] }), { tests: [], jobs: 2, log: (line) => logs.push(line) })
   expect(logs.at(-2)).toContain("run whole")
   expect(results.find((result) => result.line === 2 && result.replacement === "/")).toMatchObject({ status: "caught", tests: ["test/price.test.ts"] })
+}, 60_000)
+
+test("catches a mutant that a test sees only through what the code does, or through a throw", async () => {
+  const source = `export function take(list: number[]) {
+  if (list.shift()) return "took"
+  return "empty"
+}
+
+export const first = (a: { b: number } | null) => a && a.b
+
+export const counted = { calls: 0 }
+const count = () => ++counted.calls
+export const once = (seen: number) => seen || count()
+`
+  const tests = `import { expect, test } from "bun:test"
+import { counted, first, once, take } from "../src/effects"
+
+test("takes the first item off the list", () => {
+  const list = [1, 2]
+  expect(take(list)).toBe("took")
+  expect(list).toEqual([2])
+})
+
+test("gives null for null", () => {
+  expect(first(null)).toBe(null)
+})
+
+test("does not count what it has seen", () => {
+  expect(once(1)).toBe(1)
+  expect(counted.calls).toBe(0)
+})
+`
+  const dir = project({ "src/effects.ts": source, "test/effects.test.ts": tests })
+  const results = await testMutants(plan({ cwd: dir, files: ["src/effects.ts"] }), { tests: [], jobs: 2 })
+  const status = (line: number, replacement: string) => results.find((result) => result.line === line && result.replacement === replacement)?.status
+  // if (true) gives the same answer, and leaves the item on the list.
+  expect(status(2, "true")).toBe("caught")
+  // a || a.b reads a property of null.
+  expect(status(6, "a || a.b")).toBe("caught")
+  // seen && count() gives 1 as well, and counts.
+  expect(status(10, "seen && count()")).toBe("caught")
+}, 60_000)
+
+test("runs a test on every mutant it reaches when the test fails with probes in the code", async () => {
+  // The test reads the function's own code, which the probes change.
+  const tests = `import { expect, test } from "bun:test"
+import { discount } from "../src/price"
+
+test("takes a tenth off a total of 100 or more", () => {
+  expect(discount.toString()).not.toContain("__tsm")
+  expect(discount(200)).toBe(180)
+  expect(discount(50)).toBe(50)
+})
+`
+  const dir = project({ "src/price.ts": PRICE, "test/price.test.ts": tests })
+  const logs: string[] = []
+  const results = await testMutants(plan({ cwd: dir, files: ["src/price.ts"] }), { tests: [], jobs: 1, log: (line) => logs.push(line) })
+  expect(logs.at(-2)).toContain("fail with the probes in the code")
+  // Nothing is known about which mutants differ in the test, so it runs on this one too.
+  expect(results.find((result) => result.line === 2 && result.replacement === ">")).toMatchObject({ status: "missed", tests: [expect.any(String)] })
 }, 60_000)

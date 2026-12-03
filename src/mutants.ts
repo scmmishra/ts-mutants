@@ -1,4 +1,5 @@
 import { parse, type ParserPlugin } from "@babel/parser"
+import type { Probe } from "./probes"
 
 /** The kinds of change ts-mutants makes. Each is a small bug that a test should notice. */
 export type Kind = "equality" | "comparison" | "arithmetic" | "logical" | "negation" | "condition" | "boolean" | "optional" | "array" | "body"
@@ -19,6 +20,8 @@ export interface Mutant {
   /** The lines of the code the change sits in. A test that runs any of them runs the change. */
   firstLine: number
   lastLine: number
+  /** How to tell, in a test run of the code as it is, whether the mutant's value differs. Some mutants have no such check. */
+  probe?: Probe
 }
 
 interface Node {
@@ -80,7 +83,7 @@ export function parseSource(file: string, source: string) {
   return parse(source, { sourceType: "module", plugins })
 }
 
-const parses = (file: string, source: string) => {
+export const parses = (file: string, source: string) => {
   try {
     parseSource(file, source)
     return true
@@ -128,7 +131,7 @@ export function findMutants(file: string, source: string): Mutant[] {
   const loopTests = new Set<Node>()
   const text = (node: Node) => source.slice(node.start, node.end)
 
-  const add = (kind: Kind, node: Node, parents: Node[], start: number, end: number, replacement: string) => {
+  const add = (kind: Kind, node: Node, parents: Node[], start: number, end: number, replacement: string, probe?: Probe) => {
     const key = `${start}:${end}:${replacement}`
     if (seen.has(key) || source.slice(start, end) === replacement) return
     seen.add(key)
@@ -146,6 +149,8 @@ export function findMutants(file: string, source: string): Mutant[] {
       column: start - lineStarts[line - 1]! + 1,
       firstLine: lineOf(node.start),
       lastLine: lineOf(Math.max(node.start, node.end - 1)),
+      // A call in an enum's member would change what the enum compiles to.
+      ...(probe && !parents.some((parent) => parent.type === "TSEnumDeclaration") ? { probe } : {}),
     })
   }
 
@@ -160,8 +165,10 @@ export function findMutants(file: string, source: string): Mutant[] {
     const at = source.indexOf(operator, left.end)
     if (at < 0 || at >= right.start) return
     for (const to of swap.to) {
+      const truthiness = onlyTested(node, parents)
       if (node.type !== "LogicalExpression") {
-        add(swap.kind, node, parents, at, at + operator.length, to)
+        const probe: Probe = { shape: "binary", start: node.start, end: node.end, operatorStart: at, operatorEnd: at + operator.length, operator, to, truthiness }
+        add(swap.kind, node, parents, at, at + operator.length, to, probe)
         continue
       }
       // && and || bind with different strength, so the new operator could regroup the chain it sits in.
@@ -176,12 +183,25 @@ export function findMutants(file: string, source: string): Mutant[] {
         grouped(right) +
         source.slice(right.end, node.end)
       if (parents.at(-1)?.type === "LogicalExpression" && !node.extra?.parenthesized) replacement = `(${replacement})`
-      add(swap.kind, node, parents, node.start, node.end, replacement)
+      // A right side on several lines would move the lines below it, so it counts as code that may do more than read.
+      const reads = onlyReads(right) && !text(right).includes("\n")
+      add(swap.kind, node, parents, node.start, node.end, replacement, {
+        shape: "logical",
+        start: left.start,
+        end: left.end,
+        operator,
+        to,
+        right: reads ? text(right) : null,
+        truthiness,
+      })
     }
   }
 
   const condition = (node: Node, parents: Node[], values: boolean[]) => {
-    for (const value of values) add("condition", node, parents, node.start, node.end, String(value))
+    // A constant in place of code that does more than read values also drops what that code does.
+    const probe = (value: boolean): Probe | undefined =>
+      onlyReads(node) ? { shape: "constant", start: node.start, end: node.end, value, truthiness: onlyTested(node, parents) } : undefined
+    for (const value of values) add("condition", node, parents, node.start, node.end, String(value), probe(value))
   }
 
   walk(program, [], (node, parents) => {
@@ -221,7 +241,10 @@ export function findMutants(file: string, source: string): Mutant[] {
         const at = source.indexOf("?.", before.end)
         if (at < 0) break
         const after = source.slice(at + 2).trimStart()
-        add("optional", node, parents, at, at + 2, after.startsWith("[") || after.startsWith("(") ? "" : ".")
+        // A wrap around a method would call it without its object.
+        const method = node.type === "OptionalCallExpression" && unwrapped(before).type.endsWith("MemberExpression")
+        const probe: Probe | undefined = method ? undefined : { shape: "optional", start: before.start, end: before.end }
+        add("optional", node, parents, at, at + 2, after.startsWith("[") || after.startsWith("(") ? "" : ".", probe)
         break
       }
       case "ArrayExpression":
@@ -251,6 +274,57 @@ function startsStatement(start: number, node: Node, parents: Node[]) {
       const holder = parents[i - 1]
       return !!holder && (Array.isArray(holder.body) || holder.type === "SwitchCase")
     }
+  }
+  return false
+}
+
+/** TypeScript nodes that only say what type the expression inside them has. */
+const TYPE_WRAPS = new Set(["TSAsExpression", "TSSatisfiesExpression", "TSNonNullExpression", "TSTypeAssertion"])
+
+const unwrapped = (node: Node): Node => (TYPE_WRAPS.has(node.type) ? unwrapped(node.expression as Node) : node)
+
+const LITERALS = new Set(["StringLiteral", "NumericLiteral", "BooleanLiteral", "NullLiteral", "BigIntLiteral", "RegExpLiteral"])
+
+/**
+ * Whether the code, by its syntax, only reads values: it calls nothing, awaits nothing and assigns nothing. Reading
+ * a property counts as reading, though a getter could do more.
+ */
+function onlyReads(node: Node): boolean {
+  if (TYPE_WRAPS.has(node.type)) return onlyReads(node.expression as Node)
+  if (LITERALS.has(node.type)) return true
+  switch (node.type) {
+    case "Identifier":
+    case "ThisExpression":
+      return true
+    case "TemplateLiteral":
+      return (node.expressions as Node[]).every(onlyReads)
+    case "MemberExpression":
+    case "OptionalMemberExpression":
+      return onlyReads(node.object as Node) && (!node.computed || onlyReads(node.property as Node))
+    case "UnaryExpression":
+      return node.operator !== "delete" && onlyReads(node.argument as Node)
+    case "BinaryExpression":
+    case "LogicalExpression":
+      return onlyReads(node.left as Node) && onlyReads(node.right as Node)
+    case "ConditionalExpression":
+      return onlyReads(node.test as Node) && onlyReads(node.consequent as Node) && onlyReads(node.alternate as Node)
+  }
+  return false
+}
+
+const TESTS = new Set(["IfStatement", "ConditionalExpression", "WhileStatement", "DoWhileStatement", "ForStatement"])
+
+/** Whether the code around an expression only tests if its value is truthy, so two truthy values act the same. */
+function onlyTested(node: Node, parents: Node[]): boolean {
+  let inner = node
+  for (let i = parents.length - 1; i >= 0; i--) {
+    const parent = parents[i]!
+    if (TESTS.has(parent.type)) return parent.test === inner
+    if (parent.type === "UnaryExpression") return parent.operator === "!"
+    // The value of either side of && and || can be the value of the whole, so it is used as the whole is.
+    const passesOn = TYPE_WRAPS.has(parent.type) || (parent.type === "LogicalExpression" && parent.operator !== "??")
+    if (!passesOn) return false
+    inner = parent
   }
   return false
 }

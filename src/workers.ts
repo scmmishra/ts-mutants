@@ -19,10 +19,10 @@ export interface Run {
 const running = new Set<ChildProcess>()
 
 /** Runs `bun` in its own process group, so a timeout stops the processes the tests started too. */
-export function runBun(worker: Worker, args: string[], timeoutMs: number): Promise<Run> {
+export function runBun(worker: Worker, args: string[], timeoutMs: number, env: Record<string, string> = {}): Promise<Run> {
   return new Promise((done) => {
     const started = Date.now()
-    const child = spawn(process.execPath, args, { cwd: worker.cwd, env: worker.env, detached: true, stdio: ["ignore", "pipe", "pipe"] })
+    const child = spawn(process.execPath, args, { cwd: worker.cwd, env: { ...worker.env, ...env }, detached: true, stdio: ["ignore", "pipe", "pipe"] })
     running.add(child)
     let output = ""
     child.stdout!.on("data", (data) => (output += data))
