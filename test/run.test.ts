@@ -58,7 +58,8 @@ test("lists the mutants no test notices, and leaves the project's files as they 
   expect(status(2, "/")).toBe("caught")
   expect(status(7, ">=")).toBe("caught")
   expect(status(11, "+")).toBe("uncovered")
-  expect(results.find((result) => result.status === "caught")!.tests).toEqual(["test/price.test.ts"])
+  // Each mutant runs only the tests that reach it.
+  expect(results.find((result) => result.line === 7 && result.replacement === ">=")!.tests).toEqual(["test/price.test.ts > calls a total above 0 paid"])
   expect(results.every((result) => result.status !== "flaky" && result.status !== "timeout")).toBe(true)
   expect(readFileSync(join(dir, "src/price.ts"), "utf8")).toBe(PRICE)
 }, 60_000)
@@ -82,3 +83,26 @@ test("stops before any mutant when a test fails on the code as it is", async () 
   const found = plan({ cwd: dir, files: ["src/price.ts"] })
   expect(testMutants(found, { tests: [], jobs: 1 })).rejects.toThrow("The tests must pass before any mutant runs")
 }, 30_000)
+
+test("runs a test file whole when one of its tests fails alone", async () => {
+  // The second test needs the first to have run.
+  const ordered = `import { expect, test } from "bun:test"
+import { discount } from "../src/price"
+
+let seen = 0
+
+test("counts a discount", () => {
+  seen = discount(200)
+  expect(seen).toBe(180)
+})
+
+test("keeps what the test before saw", () => {
+  expect(seen).toBe(180)
+})
+`
+  const dir = project({ "src/price.ts": PRICE, "test/price.test.ts": ordered })
+  const logs: string[] = []
+  const results = await testMutants(plan({ cwd: dir, files: ["src/price.ts"] }), { tests: [], jobs: 2, log: (line) => logs.push(line) })
+  expect(logs.at(-2)).toContain("run whole")
+  expect(results.find((result) => result.line === 2 && result.replacement === "/")).toMatchObject({ status: "caught", tests: ["test/price.test.ts"] })
+}, 60_000)

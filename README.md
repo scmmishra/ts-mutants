@@ -75,7 +75,8 @@ It leaves types, string text and `console` calls alone.
 1. It parses each file with Babel's parser and lists the mutants. It drops a mutant whose code no longer parses.
 2. It copies the project once for each job, so your files never change. A copy holds the files Git knows and the `node_modules` folders. On macOS and on Linux file systems that support it, the copy shares the files' disk blocks.
 3. It runs each test file once with coverage, to learn which test files run each line. A test file that fails stops the run.
-4. It writes each mutant into a copy, and runs only the test files that run its lines. The fastest file runs first, and the run stops at the first failure.
+4. In each test file that runs a mutated line, it runs each test alone with coverage. So a mutant runs only the tests that run its lines. If a test fails when it runs alone, twice, its file runs whole instead.
+5. It writes each mutant into a copy, and runs the tests that reach it with `bun test -t`. The fastest test runs first, and the run stops at the first failure.
 
 The tests run with `HOME` set to an empty folder, so a mutant cannot reach your files through `~`. A test that needs your Git config or other files in your home folder fails before any mutant runs.
 

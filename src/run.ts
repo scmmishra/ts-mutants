@@ -1,20 +1,18 @@
-import { spawn, type ChildProcess } from "node:child_process"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, relative, resolve } from "node:path"
 import { copyProject } from "./copies"
-import { parseLcov } from "./coverage"
+import { exactly, measureTests, testArg, type Unit } from "./coverage"
 import { changesSince, gitRoot, projectFiles, type Changes } from "./git"
 import { findMutants, type Mutant } from "./mutants"
+import { firstFailure, onWorkers, runBun, stopAll, type Run, type Worker } from "./workers"
 
 const SOURCE_FILE = /\.[cm]?[jt]sx?$/
 /** The files `bun test` takes for tests. */
 const TEST_FILE = /[._](test|spec)\.[cm]?[jt]sx?$/
-/** A test run may take this many times as long as the run that measured coverage, plus the margin below. */
+/** A test run may take this many times as long as the tests took when coverage was measured, plus the margin. */
 const TIMEOUT_FACTOR = 3
 const TIMEOUT_MARGIN_MS = 10_000
-/** A coverage run that takes longer than this has hung. */
-const COVERAGE_TIMEOUT_MS = 10 * 60_000
 
 /**
  * - caught: a test failed, twice.
@@ -27,7 +25,7 @@ export type Status = "caught" | "missed" | "timeout" | "uncovered" | "flaky"
 
 export interface Result extends Mutant {
   status: Status
-  /** The test files run, from the root. */
+  /** The tests run, as `<file> > <full name>`, or a file alone where the whole file ran. */
   tests: string[]
   /** The first test that failed. */
   failed?: string
@@ -85,57 +83,6 @@ export function plan({ cwd, files, since }: { cwd: string; files: string[]; sinc
   return { root, base, mutants, sources }
 }
 
-interface Run {
-  code: number | null
-  timedOut: boolean
-  output: string
-  ms: number
-}
-
-const running = new Set<ChildProcess>()
-
-/** Runs `bun` in its own process group, so a timeout stops the processes the tests started too. */
-function runBun(cwd: string, args: string[], env: Record<string, string | undefined>, timeoutMs: number): Promise<Run> {
-  return new Promise((done) => {
-    const started = Date.now()
-    const child = spawn(process.execPath, args, { cwd, env, detached: true, stdio: ["ignore", "pipe", "pipe"] })
-    running.add(child)
-    let output = ""
-    child.stdout!.on("data", (data) => (output += data))
-    child.stderr!.on("data", (data) => (output += data))
-    let timedOut = false
-    const timer = setTimeout(() => {
-      timedOut = true
-      stopGroup(child)
-    }, timeoutMs)
-    child.on("close", (code) => {
-      clearTimeout(timer)
-      running.delete(child)
-      done({ code, timedOut, output, ms: Date.now() - started })
-    })
-  })
-}
-
-function stopGroup(child: ChildProcess) {
-  try {
-    process.kill(-child.pid!, "SIGKILL")
-  } catch {
-    // The group has already ended.
-  }
-}
-
-const firstFailure = (output: string) => /^\(fail\) (.+?)(?: \[[\d.]+m?s\])?$/m.exec(output.replace(/\x1b\[[0-9;]*m/g, ""))?.[1]
-
-/** Runs each item on a free worker, one at a time per worker. */
-async function onWorkers<T>(items: T[], workers: string[], work: (item: T, worker: string, index: number) => Promise<void>) {
-  const queue = [...items]
-  await Promise.all(
-    workers.map(async (worker, index) => {
-      for (let item = queue.shift(); item !== undefined; item = queue.shift()) await work(item, worker, index)
-    }),
-  )
-}
-
 export interface TestOptions {
   /** Paths from the cwd. Only test files under them run. With none, every test file under the cwd may run. */
   tests: string[]
@@ -150,7 +97,7 @@ export async function testMutants(plan: Plan, options: TestOptions): Promise<Res
   const log = options.log ?? (() => {})
   const scratch = mkdtempSync(join(tmpdir(), "ts-mutants-"))
   const stop = () => {
-    for (const child of running) stopGroup(child)
+    stopAll()
     rmSync(scratch, { recursive: true, force: true })
     process.exit(130)
   }
@@ -163,72 +110,47 @@ export async function testMutants(plan: Plan, options: TestOptions): Promise<Res
     )
     if (!testFiles.length) throw new Error("Found no test files to run.")
 
-    const jobs = Math.max(1, Math.min(options.jobs, plan.mutants.length))
+    const jobs = Math.max(1, options.jobs)
     log(`Copying the project for ${jobs} ${jobs === 1 ? "worker" : "workers"}…`)
-    const workers = Array.from({ length: jobs }, (_, index) => join(scratch, `copy-${index}`))
-    await Promise.all(workers.map((folder) => copyProject(root, folder)))
-    // Each worker's tests get a home folder of their own, so a mutant cannot reach the user's files through ~.
-    const envs = workers.map((_, index) => {
-      const home = join(scratch, `home-${index}`)
-      mkdirSync(home)
-      return { ...process.env, HOME: home }
-    })
-    const testArg = (file: string) => `./${relative(base, file)}`
+    const workers: Worker[] = await Promise.all(
+      Array.from({ length: jobs }, async (_, index) => {
+        const folder = join(scratch, `copy-${index}`)
+        await copyProject(root, folder)
+        // Each worker's tests get a home folder of their own, so a mutant cannot reach the user's files through ~.
+        const home = join(scratch, `home-${index}`)
+        mkdirSync(home)
+        return { folder, cwd: join(folder, base), env: { ...process.env, HOME: home } }
+      }),
+    )
 
-    // One coverage run for each test file says which test files run each line.
-    log(`Measuring which of ${testFiles.length} test files run which lines…`)
-    const covers = new Map<string, Map<number, Set<string>>>()
-    const baseline = new Map<string, number>()
-    const failures: string[] = []
-    await onWorkers(testFiles, workers, async (file, worker, index) => {
-      const dir = join(scratch, "coverage", file)
-      const run = await runBun(
-        join(worker, base),
-        ["test", testArg(file), "--coverage", "--coverage-reporter=lcov", `--coverage-dir=${dir}`],
-        envs[index]!,
-        COVERAGE_TIMEOUT_MS,
-      )
-      if (run.code !== 0) {
-        failures.push(`${file} ${run.timedOut ? "timed out" : "fails"} with no mutant:\n${run.output.trim().split("\n").slice(-15).join("\n")}`)
-        return
-      }
-      baseline.set(file, run.ms)
-      const report = join(dir, "lcov.info")
-      if (!existsSync(report)) return
-      for (const [path, lines] of parseLcov(readFileSync(report, "utf8"), join(worker, base))) {
-        const source = relative(worker, path)
-        if (!sources.has(source)) continue
-        const byLine = covers.get(source) ?? covers.set(source, new Map()).get(source)!
-        for (const [line, count] of lines) if (count > 0) (byLine.get(line) ?? byLine.set(line, new Set()).get(line)!).add(file)
-      }
-    })
-    if (failures.length) throw new Error(`The tests must pass before any mutant runs.\n\n${failures.join("\n\n")}`)
+    const wanted = new Map<string, Set<number>>()
+    for (const mutant of plan.mutants) {
+      const lines = wanted.get(mutant.file) ?? wanted.set(mutant.file, new Set()).get(mutant.file)!
+      for (let line = mutant.firstLine; line <= mutant.lastLine; line++) lines.add(line)
+    }
+    log(`Running ${testFiles.length} test files with coverage…`)
+    const units = await measureTests({ testFiles, workers, base, scratch, wanted, log })
 
     log(`Running ${plan.mutants.length} mutants…`)
     const results: Result[] = []
-    await onWorkers(plan.mutants, workers, async (mutant, worker, index) => {
-      const tests = new Set<string>()
-      for (let line = mutant.firstLine; line <= mutant.lastLine; line++) for (const test of covers.get(mutant.file)?.get(line) ?? []) tests.add(test)
-      // The fastest test files run first, and the run stops at the first failure.
-      const ordered = [...tests].sort((a, b) => baseline.get(a)! - baseline.get(b)!)
-      const result: Result = { ...mutant, status: "uncovered", tests: ordered }
-      if (ordered.length) {
+    await onWorkers(plan.mutants, workers, async (mutant, worker) => {
+      const reaching = units.filter((unit) => {
+        const lines = unit.lines.get(mutant.file)
+        if (!lines) return false
+        for (let line = mutant.firstLine; line <= mutant.lastLine; line++) if (lines.has(line)) return true
+        return false
+      })
+      const result: Result = {
+        ...mutant,
+        status: "uncovered",
+        tests: reaching.map((unit) => (unit.name === null ? unit.file : `${unit.file} > ${unit.name}`)),
+      }
+      if (reaching.length) {
         const source = sources.get(mutant.file)!
-        const path = join(worker, mutant.file)
-        const timeout = ordered.reduce((sum, test) => sum + baseline.get(test)!, 0) * TIMEOUT_FACTOR + TIMEOUT_MARGIN_MS
-        const args = ["test", ...ordered.map(testArg), "--bail"]
+        const path = join(worker.folder, mutant.file)
         writeFileSync(path, source.slice(0, mutant.start) + mutant.replacement + source.slice(mutant.end))
         try {
-          const run = await runBun(join(worker, base), args, envs[index]!, timeout)
-          result.ms = run.ms
-          if (run.timedOut) result.status = "timeout"
-          else if (run.code === 0) result.status = "missed"
-          else {
-            // A test that fails under load may pass alone, so a failure counts only if it happens again.
-            const again = await runBun(join(worker, base), args, envs[index]!, timeout)
-            result.status = again.code === 0 && !again.timedOut ? "flaky" : "caught"
-            result.failed = firstFailure(run.output)
-          }
+          Object.assign(result, await runMutant(worker, base, reaching))
         } finally {
           writeFileSync(path, source)
         }
@@ -242,4 +164,34 @@ export async function testMutants(plan: Plan, options: TestOptions): Promise<Res
     process.off("SIGTERM", stop)
     rmSync(scratch, { recursive: true, force: true })
   }
+}
+
+/**
+ * Runs the tests that reach a mutant, the quickest first, and stops at the first failure. `-t` applies to every
+ * file in a run, so tests picked by name run apart from files that run whole.
+ */
+async function runMutant(worker: Worker, base: string, units: Unit[]): Promise<Pick<Result, "status" | "failed" | "ms">> {
+  const byName = units.filter((unit) => unit.name !== null)
+  const whole = units.filter((unit) => unit.name === null)
+  const msOf = (group: Unit[]) => group.reduce((sum, unit) => sum + unit.ms, 0)
+  const runs = [byName, whole]
+    .filter((group) => group.length)
+    .sort((a, b) => msOf(a) - msOf(b))
+    .map((group) => {
+      const sorted = [...group].sort((a, b) => a.ms - b.ms)
+      const files = [...new Set(sorted.map((unit) => testArg(base, unit.file)))]
+      const names = group === byName ? ["-t", exactly(sorted.map((unit) => unit.name!))] : []
+      return { args: ["test", ...files, ...names, "--bail"], timeout: msOf(group) * TIMEOUT_FACTOR + TIMEOUT_MARGIN_MS }
+    })
+  let ms = 0
+  for (const { args, timeout } of runs) {
+    const run: Run = await runBun(worker, args, timeout)
+    ms += run.ms
+    if (run.timedOut) return { status: "timeout", ms }
+    if (run.code === 0) continue
+    // A test that fails under load may pass when it runs again, so a failure counts only if it happens twice.
+    const again = await runBun(worker, args, timeout)
+    return { status: again.code === 0 && !again.timedOut ? "flaky" : "caught", failed: firstFailure(run.output), ms: ms + again.ms }
+  }
+  return { status: "missed", ms }
 }

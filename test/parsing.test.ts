@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test"
 import { parseDiff } from "../src/git"
-import { parseLcov } from "../src/coverage"
+import { exactly, parseJunit, parseLcov } from "../src/coverage"
 
 test("reads the lines a diff adds or changes, and leaves out deleted files and pure deletions", () => {
   const diff = [
@@ -47,4 +47,26 @@ test("reads how often each line ran, from an lcov report", () => {
       ["/project/src/b.ts", new Map([[5, 1]])],
     ]),
   )
+})
+
+test("reads the full names of the tests that ran, as bun test -t matches them", () => {
+  const report = `<?xml version="1.0" encoding="UTF-8"?>
+<testsuites name="bun test" tests="4">
+  <testsuite name="test/a.test.ts" file="test/a.test.ts">
+    <testsuite name="outer (x)" file="test/a.test.ts" line="3">
+      <testsuite name="inner" file="test/a.test.ts" line="4">
+        <testcase name="it&apos;s [1]" classname="inner &gt; outer (x)" time="0.1" />
+      </testsuite>
+      <testcase name="plain" classname="outer (x)" time="0" />
+    </testsuite>
+    <testcase name="later" classname="" time="0">
+      <skipped />
+    </testcase>
+    <testcase name="top &amp; &#x41;" classname="" time="0" />
+  </testsuite>
+</testsuites>`
+  const names = parseJunit(report)
+  expect(names).toEqual(["outer (x) inner it's [1]", "outer (x) plain", "top & A"])
+  expect(new RegExp(exactly(names)).test("outer (x) inner it's [1]")).toBe(true)
+  expect(new RegExp(exactly(names)).test("outer (x) inner it's [1] more")).toBe(false)
 })
