@@ -43,7 +43,7 @@ Here no test checks a total of exactly 100.
 
 ## Results
 
-- **caught**: a test failed. ts-mutants runs the tests again, and counts it only if they fail again.
+- **caught**: a test failed. ts-mutants runs that test again, and counts it only if it fails again.
 - **missed**: every test that runs the changed line passed.
 - **timeout**: the tests ran too long, so the change likely made them hang. This counts as caught.
 - **uncovered**: no test runs the changed line.
@@ -76,7 +76,7 @@ It leaves types, string text and `console` calls alone.
 2. It copies the project once for each job, so your files never change. A copy holds the files Git knows and the `node_modules` folders. On macOS and on Linux file systems that support it, the copy shares the files' disk blocks.
 3. It runs each test file once with coverage, to learn which test files run each line. A test file that fails stops the run.
 4. In each test file that runs a mutated line, it runs each test alone, with coverage and with probes in the code. A probe wraps an expression and checks whether a mutant would compute another value there. If a test fails when it runs alone, twice, its file runs whole instead.
-5. It writes each mutant into a copy, and runs the tests that reach it with `bun test -t`. It leaves out a test in which the mutant computes the same value as your code, since that test cannot fail. The fastest test runs first, and the run stops at the first failure.
+5. It writes each mutant into a copy, and runs the tests that reach it with `bun test -t`. It leaves out a test in which the mutant computes the same value as your code, since that test cannot fail. The tests that caught a mutant a few lines away run first, and a run stops at the first failure.
 
 A mutant that computes the same value in every test that reaches it is missed, and no test runs for it.
 

@@ -63,5 +63,5 @@ export async function onWorkers<T>(items: T[], workers: Worker[], work: (item: T
   )
 }
 
-/** The name of the first test that failed, from `bun test`'s output. */
+/** The first test that failed, as `bun test` prints it, with its describe blocks before it. */
 export const firstFailure = (output: string) => /^\(fail\) (.+?)(?: \[[\d.]+m?s\])?$/m.exec(output.replace(/\x1b\[[0-9;]*m/g, ""))?.[1]

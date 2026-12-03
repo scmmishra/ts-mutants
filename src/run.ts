@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { tmpdir } from "node:os"
 import { join, relative, resolve } from "node:path"
 import { copyProject } from "./copies"
-import { exactly, measureTests, testArg, type Unit } from "./coverage"
+import { exactly, measureTests, printed, testArg, type Unit } from "./coverage"
 import { changesSince, gitRoot, projectFiles, type Changes } from "./git"
 import { findMutants, parses, type Mutant } from "./mutants"
 import { addProbes } from "./probes"
@@ -150,6 +150,8 @@ export async function testMutants(plan: Plan, options: TestOptions): Promise<Res
     log(`Running ${plan.mutants.length} mutants…`)
     const results: Result[] = []
     const numbered = plan.mutants.map((mutant, id) => ({ mutant, id }))
+    // The test that caught each mutant so far, by mutated file, with the mutant's line.
+    const catches = new Map<string, { line: number; unit: Unit }[]>()
     await onWorkers(numbered, workers, async ({ mutant: { probe, ...mutant }, id }, worker) => {
       const reaching = units.filter((unit) => {
         const lines = unit.lines.get(mutant.file)
@@ -162,14 +164,21 @@ export async function testMutants(plan: Plan, options: TestOptions): Promise<Res
       const result: Result = {
         ...mutant,
         status: reaching.length ? "missed" : "uncovered",
-        tests: differing.map((unit) => (unit.name === null ? unit.file : `${unit.file} > ${unit.name}`)),
+        tests: differing.map((unit) => (unit.path === null ? unit.file : `${unit.file} > ${printed(unit.path)}`)),
       }
       if (differing.length) {
         const source = sources.get(mutant.file)!
         const path = join(worker.folder, mutant.file)
         writeFileSync(path, source.slice(0, mutant.start) + mutant.replacement + source.slice(mutant.end))
         try {
-          Object.assign(result, await runMutant(worker, base, differing))
+          // A test that caught a mutant a few lines away is the most likely to catch this one.
+          const nearby = (catches.get(mutant.file) ?? [])
+            .filter(({ unit }) => differing.includes(unit))
+            .sort((a, b) => Math.abs(a.line - mutant.line) - Math.abs(b.line - mutant.line))
+          const likely = [...new Set(nearby.map(({ unit }) => unit))].slice(0, LIKELY)
+          const { by, ...outcome } = await runMutant(worker, base, differing, likely)
+          if (by) (catches.get(mutant.file) ?? catches.set(mutant.file, []).get(mutant.file)!).push({ line: mutant.line, unit: by })
+          Object.assign(result, outcome)
         } finally {
           writeFileSync(path, source)
         }
@@ -185,32 +194,54 @@ export async function testMutants(plan: Plan, options: TestOptions): Promise<Res
   }
 }
 
+/** How many tests that caught a mutant nearby run before the others. */
+const LIKELY = 3
+
+type Outcome = Pick<Result, "status" | "failed" | "ms"> & { by?: Unit }
+
 /**
- * Runs the tests that reach a mutant, the quickest first, and stops at the first failure. `-t` applies to every
- * file in a run, so tests picked by name run apart from files that run whole.
+ * Runs the tests on a mutant, and stops at the first failure. `likely` are the tests most likely to fail, and they
+ * run first, since a mutant most tests pass on costs the time of every test before the one that fails. If they
+ * pass, all of `units` run, so a mutant is missed only when every test passed in one run.
+ *
+ * A failure counts only if it happens twice, since a test that fails under load may pass when it runs again. The
+ * second time, only the test that failed runs.
  */
-async function runMutant(worker: Worker, base: string, units: Unit[]): Promise<Pick<Result, "status" | "failed" | "ms">> {
-  const byName = units.filter((unit) => unit.name !== null)
-  const whole = units.filter((unit) => unit.name === null)
+async function runMutant(worker: Worker, base: string, units: Unit[], likely: Unit[]): Promise<Outcome> {
   const msOf = (group: Unit[]) => group.reduce((sum, unit) => sum + unit.ms, 0)
-  const runs = [byName, whole]
-    .filter((group) => group.length)
-    .sort((a, b) => msOf(a) - msOf(b))
-    .map((group) => {
-      const sorted = [...group].sort((a, b) => a.ms - b.ms)
-      const files = [...new Set(sorted.map((unit) => testArg(base, unit.file)))]
-      const names = group === byName ? ["-t", exactly(sorted.map((unit) => unit.name!))] : []
-      return { args: ["test", ...files, ...names, "--bail"], timeout: msOf(group) * TIMEOUT_FACTOR + TIMEOUT_MARGIN_MS }
-    })
+  const timeoutOf = (group: Unit[]) => msOf(group) * TIMEOUT_FACTOR + TIMEOUT_MARGIN_MS
+  const argsOf = (group: Unit[]) => {
+    const files = [...new Set([...group].sort((a, b) => a.ms - b.ms).map((unit) => testArg(base, unit.file)))]
+    const named = group.flatMap((unit) => (unit.path ? [unit.path] : []))
+    return ["test", ...files, ...(named.length ? ["-t", exactly(named)] : []), "--bail"]
+  }
+  // `-t` applies to every file in a run, so tests picked by name run apart from files that run whole.
+  const byName = units.filter((unit) => unit.path !== null)
+  const whole = units.filter((unit) => unit.path === null)
+  const all = [byName, whole].filter((group) => group.length).sort((a, b) => msOf(a) - msOf(b))
+  const first = likely.length && likely.length < byName.length ? [likely] : []
+
   let ms = 0
-  for (const { args, timeout } of runs) {
-    const run: Run = await runBun(worker, args, timeout)
+  const runTests = async (group: Unit[]) => {
+    const run: Run = await runBun(worker, argsOf(group), timeoutOf(group))
     ms += run.ms
+    return run
+  }
+  for (const [index, group] of [...first, ...all].entries()) {
+    const run = await runTests(group)
     if (run.timedOut) return { status: "timeout", ms }
     if (run.code === 0) continue
-    // A test that fails under load may pass when it runs again, so a failure counts only if it happens twice.
-    const again = await runBun(worker, args, timeout)
-    return { status: again.code === 0 && !again.timedOut ? "flaky" : "caught", failed: firstFailure(run.output), ms: ms + again.ms }
+    const failed = firstFailure(run.output)
+    const by = group.filter((unit) => unit.path && printed(unit.path) === failed)
+    // Two files can hold a test of one name. Then all of the run runs again.
+    if (by.length === 1) {
+      const again = await runTests(by)
+      if (again.code !== 0 || again.timedOut) return { status: "caught", failed, ms, by: by[0] }
+    }
+    const again = await runTests(group)
+    if (again.code !== 0 || again.timedOut) return { status: "caught", failed, ms }
+    // The likely tests are among all the tests, which run next and so say whether the failure happens again.
+    if (index >= first.length) return { status: "flaky", failed, ms }
   }
   return { status: "missed", ms }
 }

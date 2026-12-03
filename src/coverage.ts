@@ -13,8 +13,8 @@ const ALONE_MARGIN_MS = 10_000
 export interface Unit {
   /** The test file, from the root. */
   file: string
-  /** The test's full name, as `bun test -t` matches it. Null stands for every test in the file. */
-  name: string | null
+  /** The names of the describe blocks around the test, then the test's own name. Null stands for every test in the file. */
+  path: string[] | null
   ms: number
   /** The lines it runs, in each mutated file. */
   lines: Map<string, Set<number>>
@@ -51,35 +51,38 @@ const decode = (text: string) =>
   )
 
 /**
- * Reads the full names of the tests that ran, from the JUnit report of one test file. A full name is the names of
- * the describe blocks around a test and the test's own name, joined by spaces. That is what `bun test -t` matches.
+ * Reads the tests that ran, from the JUnit report of one test file. Each is the names of the describe blocks around
+ * the test, then the test's own name.
  */
-export function parseJunit(report: string): string[] {
-  const names: string[] = []
+export function parseJunit(report: string): string[][] {
+  const tests: string[][] = []
   // The first suite is the file. The ones inside it are describe blocks.
   const suites: string[] = []
-  let open: { name: string; skipped: boolean } | undefined
+  let open: { path: string[]; skipped: boolean } | undefined
   const nameOf = (attributes: string) => decode(/\bname="([^"]*)"/.exec(attributes)?.[1] ?? "")
-  const fullName = (name: string) => [...suites.slice(1), name].join(" ")
+  const pathOf = (attributes: string) => [...suites.slice(1), nameOf(attributes)]
   for (const [, closing, tag, attributes, selfClosing] of report.matchAll(/<(\/?)(testsuite|testcase|skipped)\b([^>]*?)(\/?)>/g)) {
     if (tag === "testsuite") {
       if (closing) suites.pop()
       else if (!selfClosing) suites.push(nameOf(attributes!))
     } else if (tag === "testcase") {
       if (closing) {
-        if (open && !open.skipped) names.push(open.name)
+        if (open && !open.skipped) tests.push(open.path)
         open = undefined
-      } else if (selfClosing) names.push(fullName(nameOf(attributes!)))
-      else open = { name: fullName(nameOf(attributes!)), skipped: false }
+      } else if (selfClosing) tests.push(pathOf(attributes!))
+      else open = { path: pathOf(attributes!), skipped: false }
     } else if (open && !closing) open.skipped = true
   }
-  return names
+  return tests
 }
 
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
 
-/** A `bun test -t` pattern that matches these full names and no others. */
-export const exactly = (names: string[]) => `^(?:${names.map(escape).join("|")})$`
+/** A `bun test -t` pattern that matches these tests and no others. Bun matches a test by its names joined by spaces. */
+export const exactly = (tests: string[][]) => `^(?:${tests.map((path) => escape(path.join(" "))).join("|")})$`
+
+/** A test as `bun test` prints it when it fails. */
+export const printed = (path: string[]) => path.join(" > ")
 
 export interface Measure {
   /** Test files, from the root. */
@@ -142,7 +145,7 @@ export async function measureTests({ testFiles, workers, base, scratch, wanted, 
   // Bun writes no JUnit report into a folder that does not exist.
   mkdirSync(join(scratch, "junit"), { recursive: true })
   // Names are null when Bun wrote no JUnit report. Then the file runs whole.
-  const files = new Map<string, { names: string[] | null; ms: number; lines: Map<string, Set<number>> }>()
+  const files = new Map<string, { tests: string[][] | null; ms: number; lines: Map<string, Set<number>> }>()
   const failures: string[] = []
   await onWorkers(testFiles, workers, async (file, worker) => {
     const junit = join(scratch, "junit", `${testFiles.indexOf(file)}.xml`)
@@ -151,17 +154,17 @@ export async function measureTests({ testFiles, workers, base, scratch, wanted, 
       failures.push(`${file} ${run.timedOut ? "timed out" : "fails"} with no mutant:\n${run.output.trim().split("\n").slice(-15).join("\n")}`)
       return
     }
-    files.set(file, { names: existsSync(junit) ? parseJunit(readFileSync(junit, "utf8")) : null, ms: run.ms, lines: lines() })
+    files.set(file, { tests: existsSync(junit) ? parseJunit(readFileSync(junit, "utf8")) : null, ms: run.ms, lines: lines() })
   })
   if (failures.length) throw new Error(`The tests must pass before any mutant runs.\n\n${failures.join("\n\n")}`)
 
   const units: Unit[] = []
-  const alone: { file: string; name: string }[] = []
-  for (const [file, { names, ms, lines }] of files) {
+  const alone: { file: string; path: string[] }[] = []
+  for (const [file, { tests, ms, lines }] of files) {
     const reaches = [...wanted].some(([source, wantedLines]) => [...(lines.get(source) ?? [])].some((line) => wantedLines.has(line)))
     if (!reaches) continue
-    if (names === null) units.push({ file, name: null, ms, lines, ...unknown() })
-    else alone.push(...names.map((name) => ({ file, name })))
+    if (tests === null) units.push({ file, path: null, ms, lines, ...unknown() })
+    else alone.push(...tests.map((path) => ({ file, path })))
   }
 
   log(`Measuring what each of ${alone.length} tests does with the mutated lines…`)
@@ -170,16 +173,16 @@ export async function measureTests({ testFiles, workers, base, scratch, wanted, 
   const blind = new Set<string>()
   for (const worker of workers) write(worker, withProbes)
   try {
-    await onWorkers(alone, workers, async ({ file, name }, worker) => {
+    await onWorkers(alone, workers, async ({ file, path }, worker) => {
       if (together.has(file)) return
-      const args = [testArg(base, file), "-t", exactly([name])]
+      const args = [testArg(base, file), "-t", exactly([path])]
       const timeout = files.get(file)!.ms * ALONE_FACTOR + ALONE_MARGIN_MS
       const units = found.get(file) ?? found.set(file, []).get(file)!
       let measured = await coverage(worker, args, timeout)
       // A test that fails under load may pass when it runs again.
       if (measured.run.code !== 0) measured = await coverage(worker, args, timeout)
       if (measured.run.code === 0) {
-        units.push({ file, name, ms: measured.run.ms, lines: measured.lines(), ...measured.record() })
+        units.push({ file, path, ms: measured.run.ms, lines: measured.lines(), ...measured.record() })
         return
       }
       // The test may fail because it needs the tests before it, or because of the probes. The code as it is tells.
@@ -191,8 +194,8 @@ export async function measureTests({ testFiles, workers, base, scratch, wanted, 
       }
       if (measured.run.code !== 0) together.add(file)
       else {
-        blind.add(`${file} > ${name}`)
-        units.push({ file, name, ms: measured.run.ms, lines: measured.lines(), ...unknown() })
+        blind.add(`${file} > ${printed(path)}`)
+        units.push({ file, path, ms: measured.run.ms, lines: measured.lines(), ...unknown() })
       }
     })
   } finally {
@@ -200,7 +203,7 @@ export async function measureTests({ testFiles, workers, base, scratch, wanted, 
   }
   for (const file of new Set(alone.map(({ file }) => file))) {
     const { ms, lines } = files.get(file)!
-    if (together.has(file)) units.push({ file, name: null, ms, lines, ...unknown() })
+    if (together.has(file)) units.push({ file, path: null, ms, lines, ...unknown() })
     else units.push(...(found.get(file) ?? []))
   }
   if (together.size) log(`These test files run whole, as a test in each fails when it runs alone: ${[...together].join(", ")}`)

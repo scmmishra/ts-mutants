@@ -169,3 +169,32 @@ test("takes a tenth off a total of 100 or more", () => {
   // Nothing is known about which mutants differ in the test, so it runs on this one too.
   expect(results.find((result) => result.line === 2 && result.replacement === ">")).toMatchObject({ status: "missed", tests: [expect.any(String)] })
 }, 60_000)
+
+test("counts a failure only if the test that failed fails again, and runs first the tests that caught a mutant nearby", async () => {
+  const tests = `import { describe, expect, test } from "bun:test"
+import { discount, label } from "../src/price"
+
+describe("discount", () => {
+  test("leaves a small total alone", () => {
+    expect(discount(50)).toBe(50)
+  })
+
+  test("takes a tenth off a large total", () => {
+    expect(discount(200)).toBe(180)
+  })
+})
+
+test("calls a total above 0 paid", () => {
+  expect(label(5)).toBe("paid")
+  expect(label(0)).toBe("free")
+})
+`
+  const dir = project({ "src/price.ts": PRICE, "test/price.test.ts": tests })
+  const results = await testMutants(plan({ cwd: dir, files: ["src/price.ts"] }), { tests: [], jobs: 1 })
+  const on = (line: number, replacement: string) => results.find((result) => result.line === line && result.replacement === replacement)!
+  expect(on(2, "/")).toMatchObject({ status: "caught", failed: "discount > takes a tenth off a large total" })
+  expect(on(2, "<")).toMatchObject({ status: "caught" })
+  expect(on(2, ">").status).toBe("missed")
+  expect(on(7, ">=")).toMatchObject({ status: "caught", failed: "calls a total above 0 paid" })
+  expect(results.every((result) => result.status !== "flaky")).toBe(true)
+}, 60_000)
