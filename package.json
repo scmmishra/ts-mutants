@@ -1,0 +1,26 @@
+{
+  "name": "ts-mutants",
+  "version": "0.1.0",
+  "description": "Mutation testing for TypeScript projects that test with Bun",
+  "license": "MIT",
+  "type": "module",
+  "bin": {
+    "ts-mutants": "src/cli.ts"
+  },
+  "files": [
+    "src"
+  ],
+  "engines": {
+    "bun": ">=1.2"
+  },
+  "scripts": {
+    "check": "tsc && bun test"
+  },
+  "dependencies": {
+    "@babel/parser": "8.1.5"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.4",
+    "typescript": "7.0.2"
+  }
+}
